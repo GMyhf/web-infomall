@@ -277,6 +277,87 @@ inline bool valid_crawl_date(uint32_t date) {
     return day <= max_day;
 }
 
+// ── Newspaper page-label articles (T-018) ──────────────────────
+//
+// 586,746 source records (ids 1500000000-1500586754) carry a newspaper page
+// label in their url= field instead of a URL: "YYYY年MM月DD日-N版", GB18030
+// encoded.  Several articles share one label, so the label cannot address an
+// article on its own.  The loader maps each one to a synthetic URL built from
+// the label and the record's dataset-wide unique id:
+//
+//     http://paper.infomall.invalid/YYYY/MM/DD/N/<id>
+//
+// .invalid is reserved (RFC 2606) and never resolves, so the address cannot
+// be mistaken for a real site.  The URL passes valid_archive_url unchanged,
+// which is the point: URL validation is not relaxed to admit these records.
+constexpr const char* PAPER_HOST = "paper.infomall.invalid";
+constexpr const char* PAPER_URL_PREFIX = "http://paper.infomall.invalid/";
+
+// The synthetic URL for a page-label record, or "" when `label` is not
+// exactly a page label (page given as 1 or 2 digits, zero-padded or not), its date disagrees with the record's crawl date, or
+// the id is not positive.  Anything else that is not a URL stays rejected.
+inline std::string paper_label_url(const std::string& label, uint32_t crawl_date, long long id) {
+    auto digits = [&](size_t pos, size_t count) {
+        for (size_t i = pos; i < pos + count; i++)
+            if (label[i] < '0' || label[i] > '9') return false;
+        return true;
+    };
+    auto bytes = [&](size_t pos, const char* expected) {
+        return label.compare(pos, 2, expected, 2) == 0;
+    };
+    // YYYY 年 MM 月 DD 日 - N{1,2} 版  →  15 bytes + page digits + 2
+    if (id <= 0 || (label.size() != 18 && label.size() != 19)) return "";
+    const size_t page_len = label.size() - 17;
+    if (!digits(0, 4) || !bytes(4, "\xc4\xea") || !digits(6, 2) || !bytes(8, "\xd4\xc2") ||
+        !digits(10, 2) || !bytes(12, "\xc8\xd5") || label[14] != '-' ||
+        !digits(15, page_len) || !bytes(15 + page_len, "\xb0\xe6"))
+        return "";
+    // From 2008 the source zero-pads the page ("-01版"); earlier years do
+    // not ("-1版").  Both name the same page, so the URL carries the plain
+    // number.  Page 0 does not exist.
+    const unsigned page = static_cast<unsigned>(std::stoul(label.substr(15, page_len)));
+    if (page == 0) return "";
+    const uint32_t label_date = static_cast<uint32_t>(
+        std::stoul(label.substr(0, 4) + label.substr(6, 2) + label.substr(10, 2)));
+    if (label_date != crawl_date || !valid_crawl_date(label_date)) return "";
+    return std::string(PAPER_URL_PREFIX) + label.substr(0, 4) + "/" + label.substr(6, 2) + "/" +
+           label.substr(10, 2) + "/" + std::to_string(page) + "/" + std::to_string(id);
+}
+
+// Parse a synthetic page-label URL back into its parts.  Strict: exactly the
+// shape paper_label_url produces.
+inline bool parse_paper_url(std::string_view url, uint32_t& date, uint32_t& page, uint64_t& id) {
+    const std::string_view prefix = PAPER_URL_PREFIX;
+    if (url.size() <= prefix.size() || url.substr(0, prefix.size()) != prefix) return false;
+    std::string_view rest = url.substr(prefix.size());   // YYYY/MM/DD/N/ID
+    uint64_t parts[5] = {};
+    size_t lens[5] = {};
+    for (int k = 0; k < 5; k++) {
+        size_t n = 0;
+        while (n < rest.size() && rest[n] >= '0' && rest[n] <= '9') {
+            if (n >= 19) return false;
+            parts[k] = parts[k] * 10 + static_cast<uint64_t>(rest[n] - '0');
+            n++;
+        }
+        if (n == 0) return false;
+        lens[k] = n;
+        rest.remove_prefix(n);
+        if (k < 4) {
+            if (rest.empty() || rest[0] != '/') return false;
+            rest.remove_prefix(1);
+        }
+    }
+    if (!rest.empty() || lens[0] != 4 || lens[1] != 2 || lens[2] != 2 || lens[3] > 2 ||
+        parts[3] == 0 || parts[4] == 0 ||
+        (lens[3] == 2 && parts[3] < 10) ||                     // page "04"
+        std::to_string(parts[4]).size() != lens[4]) return false;  // id "0123"
+    date = static_cast<uint32_t>(parts[0] * 10000 + parts[1] * 100 + parts[2]);
+    if (!valid_crawl_date(date)) return false;
+    page = static_cast<uint32_t>(parts[3]);
+    id = parts[4];
+    return true;
+}
+
 inline int64_t crawl_date_ordinal(uint32_t date) {
     if (!valid_crawl_date(date)) return -1;
     uint32_t year = date / 10000;

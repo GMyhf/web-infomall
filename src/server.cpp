@@ -817,6 +817,7 @@ static std::string build_home(QueryEngine& qe, uint32_t today = 0) {
             "<p class=\"hint\">可输入完整 URL、域名，或域名片段。| "
             "<a href=\"/random\">🎲 手气不错</a> | "
             "<a href=\"/browse\">📅 按日期浏览</a> | "
+            "<a href=\"/paper\">📰 报纸版面</a> | "
             "<a href=\"/topic\">🔥 热点事件回溯</a></p>"
             "<div class=\"quick-links\">"
             "<a href=\"/search?q=sina\">sina</a>"
@@ -1432,6 +1433,70 @@ static std::string build_browse(QueryEngine& qe, const std::string& date_str) {
         html += "<div class=\"notice\">请选择或输入日期来浏览当天存档的所有页面。</div>";
     }
 
+    html += PAGE_FOOTER;
+    return html;
+}
+
+// ── Newspaper pages (T-018) ───────────────────────────────────
+
+static std::string paper_link(uint32_t date, const char* label) {
+    return "<a class=\"date-btn\" href=\"/paper?d=" + std::to_string(date) + "\">" +
+           std::string(label) + " " + fmt_date(date) + "</a>";
+}
+
+static std::string build_paper(QueryEngine& qe, uint32_t date) {
+    std::string html = page_header("报纸版面");
+    html += "<div class=\"nav-links\"><a href=\"/\">返回首页</a>"
+            "<a href=\"/sitemap?h=" + url_encode(PAPER_HOST) + "\">按年月日目录浏览</a></div>";
+    html += "<h2>📰 报纸版面</h2>"
+            "<p class=\"hint\">按版面收录的报纸文章，原始数据只有「日期-版次」而没有网址，"
+            "这里为每篇文章生成了一个仅用于本站的地址（<code>" + std::string(PAPER_HOST) +
+            "</code>，不对应任何真实网站）。</p>";
+
+    auto issue = qe.get_paper_issue(date);
+    if (issue.first_date == 0) {
+        html += "<div class=\"notice\">当前归档中没有报纸版面文章。</div>" + std::string(PAGE_FOOTER);
+        return html;
+    }
+    if (date == 0) date = issue.first_date, issue = qe.get_paper_issue(date);
+
+    std::string input_value = std::to_string(date);
+    input_value = input_value.substr(0, 4) + "-" + input_value.substr(4, 2) + "-" + input_value.substr(6, 2);
+    html += "<div class=\"date-browse-bar\"><form action=\"/paper\" method=\"get\">"
+            "<label>选择日期：</label>"
+            "<input type=\"date\" name=\"d\" value=\"" + html_escape(input_value) + "\""
+            " min=\"" + fmt_date(issue.first_date) + "\" max=\"" + fmt_date(issue.last_date) + "\">"
+            "<button>查看</button></form><div class=\"date-quick-grid\">";
+    if (issue.prev_date) html += paper_link(issue.prev_date, "← 上一期");
+    if (issue.next_date) html += paper_link(issue.next_date, "下一期 →");
+    for (uint32_t y = issue.first_date / 10000; y <= issue.last_date / 10000; y++)
+        html += "<a class=\"date-btn\" href=\"/paper?d=" + std::to_string(y) + "0101\">" +
+                std::to_string(y) + "年</a>";
+    html += "</div></div>";
+
+    if (issue.articles.empty()) {
+        html += "<div class=\"notice\">" + fmt_date(date) + " 没有版面文章。";
+        if (issue.prev_date || issue.next_date) html += "可以看看相邻的日期。";
+        html += "</div>";
+    } else {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "<h3 class=\"result-summary\">%s — 共 %zu 篇</h3>",
+                 fmt_date(date).c_str(), issue.articles.size());
+        html += buf;
+        uint32_t last_page = 0;
+        for (const auto& art : issue.articles) {
+            if (art.page != last_page) {
+                if (last_page) html += "</div>";
+                html += "<h4 style=\"margin:12px 0 6px;color:#344054\">第 " +
+                        std::to_string(art.page) + " 版</h4><div>";
+                last_page = art.page;
+            }
+            const std::string title = art.title.empty() ? "（无标题）" : art.title;
+            html += "<div class=\"result-item\"><a href=\"/replay?url=" + url_encode(art.url) +
+                    "&date=" + std::to_string(date) + "\">" + html_escape(title) + "</a></div>";
+        }
+        html += "</div>";
+    }
     html += PAGE_FOOTER;
     return html;
 }
@@ -2201,6 +2266,19 @@ static bool handle_request(QueryEngine& qe, int csock, RateLimiter& limiter,
             date_str = normalized;
         }
         response = build_browse(qe, date_str);
+        send_response(csock, code, content_type, response, req.accepts_gzip, "", 0, wants_keepalive);
+    }
+    else if (req.path == "/paper") {
+        uint32_t paper_date = 0;
+        std::string date_str = get_param(req.query, "d");
+        if (date_str.size() == 10 && date_str[4] == '-' && date_str[7] == '-')
+            date_str = date_str.substr(0, 4) + date_str.substr(5, 2) + date_str.substr(8, 2);
+        if (!parse_date_value(date_str, paper_date, true)) {
+            send_status_response(csock, 400, "Bad Request", "text/plain; charset=utf-8",
+                                 "Invalid date; expected YYYYMMDD or YYYY-MM-DD\n");
+            return false;
+        }
+        response = build_paper(qe, paper_date);
         send_response(csock, code, content_type, response, req.accepts_gzip, "", 0, wants_keepalive);
     }
     else if (req.path == "/diff") {

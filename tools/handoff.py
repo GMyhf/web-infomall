@@ -202,7 +202,20 @@ def run_verify(skip_proto=False):
         body = proc.stdout.rstrip()
         if proc.returncode == 0:
             # 成功也保留尾部：交接时要能看到「跑过多少」，一个 ✅ 证明不了任何事。
-            tail = "\n".join(body.splitlines()[-TAIL_LINES:]) if body else ""
+            # 各套测试的 PASS/FAIL 汇总行另外全部保留：套件一多，固定行数的尾部
+            # 会把前面几套的计数挤出去（T-018 加第六套时 core checks 那行就丢了）。
+            # 汇总行可能跟在 stderr 的半行后面，所以按子串找、只截取汇总部分。
+            lines = body.splitlines()
+            tail_lines = lines[-TAIL_LINES:]
+            summaries = []
+            for line in lines[:-TAIL_LINES]:
+                for marker in ("PASS: ", "FAIL: "):
+                    at = line.find(marker)
+                    if at >= 0:
+                        summaries.append(line[at:])
+                        break
+            shown = summaries + (["…"] if summaries else []) + tail_lines
+            tail = "\n".join(shown) if body else ""
             outputs.append(f"$ {label}\n✅ exit 0\n{tail}".rstrip())
         else:
             outputs.append(f"$ {label}\n❌ exit {proc.returncode}\n{body}")

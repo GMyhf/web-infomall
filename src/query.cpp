@@ -906,6 +906,65 @@ std::vector<QueryEngine::UrlWithDate> QueryEngine::get_by_date(uint32_t date, in
     return results;
 }
 
+// ── Newspaper issue (T-018) ──────────────────────────────────
+
+QueryEngine::PaperIssue QueryEngine::get_paper_issue(uint32_t date, int limit) {
+    PaperIssue issue;
+    const std::string host = PAPER_HOST;
+    int sid = shard_for_host(host);
+    if (sid < 0 || sid >= NUM_SHARDS) return issue;
+    auto& shard = shards_[sid];
+    if (!shard.data) return issue;
+
+    // The block is sorted by url_hash, not by date, so this is a linear pass
+    // over ~587K fixed-size entries; only same-day entries touch the URL pool
+    // or the data files.
+    std::vector<const UrlIndexEntry*> hits;
+    std::string scratch;
+    auto range = find_host_range(shard.hosts, shard.header->host_count, host);
+    for (uint32_t h = range.first; h < range.second; h++) {
+        const HostBlock& hb = shard.hosts[h];
+        const UrlIndexEntry* block = shard.entries + hb.first_entry;
+        for (uint32_t i = 0; i < hb.entry_count; i++) {
+            const UrlIndexEntry& ent = block[i];
+            const uint32_t d = ent.crawl_date;
+            if (issue.first_date == 0 || d < issue.first_date) issue.first_date = d;
+            if (d > issue.last_date) issue.last_date = d;
+            if (d < date && d > issue.prev_date) issue.prev_date = d;
+            if (d > date && (issue.next_date == 0 || d < issue.next_date)) issue.next_date = d;
+            if (d == date) hits.push_back(&ent);
+        }
+    }
+
+    for (const UrlIndexEntry* ent : hits) {
+        std::string_view url = entry_url_view(*ent, sid, scratch);
+        PaperArticle art;
+        uint32_t url_date = 0;
+        if (!parse_paper_url(url, url_date, art.page, art.id) || url_date != date) continue;
+        art.url.assign(url);
+        issue.articles.push_back(std::move(art));
+    }
+    std::sort(issue.articles.begin(), issue.articles.end(),
+        [](const PaperArticle& a, const PaperArticle& b) {
+            return a.page != b.page ? a.page < b.page : a.id < b.id;
+        });
+    if (issue.articles.size() > static_cast<size_t>(std::max(limit, 0)))
+        issue.articles.resize(static_cast<size_t>(std::max(limit, 0)));
+
+    // Titles live only in the data files.  Look each one up through the
+    // normal exact-date path so a page that cannot be served is not listed.
+    std::vector<PaperArticle> servable;
+    servable.reserve(issue.articles.size());
+    for (auto& art : issue.articles) {
+        auto page = get_page_by_date(art.url, date);
+        if (!page.valid || page.url != art.url) continue;
+        art.title = std::move(page.title);
+        servable.push_back(std::move(art));
+    }
+    issue.articles = std::move(servable);
+    return issue;
+}
+
 // ── Get article by exact URL + date ──────────────────────────
 
 ArticleReader::Article QueryEngine::get_page_by_date(const std::string& url, uint32_t date) {

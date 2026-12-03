@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Web InfoMall is a Wayback Machine-like historical web page replay system for Chinese news articles (1992–2011; about 14.0 million in the source, 13.42 million served after load validation), based on Peking University Network Lab's Depot architecture. The data source is the [CWIRF 1000万新闻网页数据集](https://www.cwirf.org/).
+Web InfoMall is a Wayback Machine-like historical web page replay system for Chinese news articles (1992–2011; 14,006,823 articles served, incl. 586,746 newspaper page-label articles — see T-018 below), based on Peking University Network Lab's Depot architecture. The data source is the [CWIRF 1000万新闻网页数据集](https://www.cwirf.org/).
 
 ## Collaboration scaffold (Claude ⇄ Codex) — read before starting work
 
@@ -141,6 +141,7 @@ char url_pool[url_pool_size]   (concatenated byte slices, each entry points via 
 | `/host?h=<domain>` | Domain overview: stats, year chart, URL listing |
 | `/sitemap?h=<domain>` | URL path tree for a host |
 | `/browse?d=YYYYMMDD` | Browse pages captured on a date |
+| `/paper[?d=YYYYMMDD]` | Newspaper page-label articles for one day, grouped by page, with prev/next issue links (T-018) |
 | `/diff?url=<url>&a=<date>&b=<date>` | Paragraph-level comparison of two captures |
 | `/random` | Redirect to a random archived URL |
 | `/stats-page` | HTML archive statistics |
@@ -180,6 +181,16 @@ char url_pool[url_pool_size]   (concatenated byte slices, each entry points via 
 ### Templates directory
 
 Jinja2-style templates (`templates/*.html`) for a potential Flask/Jinja2-based server variant. The archived Python `prototype/server.py` embeds HTML inline (not using these templates); the C++ `server.cpp` embeds HTML as C string literals. Templates serve as reference layout/design.
+
+## Newspaper page-label articles (T-018)
+
+586,746 source records (all in `dat111`, ids 1500000000–1500586754) carry a newspaper page label
+in `url=` instead of a URL: `YYYY年MM月DD日-N版`, GB18030, page zero-padded from 2008 on. The loader
+maps exactly that shape (`paper_label_url` in `common.h`) to
+`http://paper.infomall.invalid/YYYY/MM/DD/N/<id>` — `.invalid` is reserved and never resolves, and
+the source id is dataset-wide unique, so the address is stable across load order. URL validation is
+**not** relaxed: the synthetic URL passes `valid_archive_url` as is, and every other non-URL is
+still rejected. `/paper` lists an issue by scanning that one host block (~587K entries, ~60–90 ms).
 
 ## RFC / encoding handling
 

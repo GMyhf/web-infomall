@@ -104,6 +104,8 @@ test: test_parse test_core load serve verify bench
 	python3 ./test_http_server.py
 	@echo "=== Archive Verify And Benchmark Regression ==="
 	python3 ./test_archive_tools.py
+	@echo "=== Newspaper Page-Label Regression ==="
+	python3 ./test_paper.py
 
 clean:
 	rm -f load serve verify bench test_parse test_store test_core *.o *.d

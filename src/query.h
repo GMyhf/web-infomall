@@ -164,6 +164,24 @@ public:
     // Browse by date
     std::vector<UrlWithDate> get_by_date(uint32_t date, int limit = 200);
 
+    // ── Newspaper page-label articles (T-018) ─────────────────
+    struct PaperArticle {
+        uint32_t page = 0;
+        uint64_t id = 0;
+        std::string url;
+        std::string title;
+    };
+    struct PaperIssue {
+        std::vector<PaperArticle> articles;  // sorted by page, then id
+        uint32_t prev_date = 0;              // nearest earlier date with articles, 0 if none
+        uint32_t next_date = 0;              // nearest later date with articles, 0 if none
+        uint32_t first_date = 0;             // whole collection's range, 0 if empty
+        uint32_t last_date = 0;
+    };
+    // One scan of the paper host's block: the issue for `date` (titles read
+    // from the data files, at most `limit` articles) plus navigation dates.
+    PaperIssue get_paper_issue(uint32_t date, int limit = 1000);
+
     // Get article by exact URL + date (for diff)
     ArticleReader::Article get_page_by_date(const std::string& url, uint32_t date);
 

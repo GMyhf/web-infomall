@@ -662,6 +662,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::vector<TitlePosting>> title_idx; // term -> postings
 
     int total = 0;
+    uint64_t paper_articles = 0;   // page-label records mapped to synthetic URLs
     uint32_t date_min = UINT32_MAX, date_max = 0;
     uint32_t existing_articles = 0;
     std::set<int> completed_this_run;
@@ -749,6 +750,15 @@ int main(int argc, char** argv) {
                     return;
                 }
                 uint32_t date = static_cast<uint32_t>(strtoul(art.time.c_str(), nullptr, 10));
+                // Newspaper page labels become synthetic URLs (T-018); every
+                // other non-URL is still rejected below.
+                if (!valid_archive_url(art.url)) {
+                    std::string paper_url = paper_label_url(art.url, date, art.id);
+                    if (!paper_url.empty()) {
+                        art.url = std::move(paper_url);
+                        paper_articles++;
+                    }
+                }
                 if (!valid_crawl_date(date) || !valid_archive_url(art.url)) {
                     fprintf(stderr, "WARN: Invalid date or URL for article %d; skipping\n", art.id);
                     validation_error = true;
@@ -829,6 +839,9 @@ int main(int argc, char** argv) {
 
     double load_time = elapsed() - t0;
     printf("\nLoaded %d articles in %.1fs\n", total, load_time);
+    if (paper_articles > 0)
+        printf("  including %llu newspaper page-label articles under http://%s/\n",
+               static_cast<unsigned long long>(paper_articles), PAPER_HOST);
 
     if (!store.finish()) {
         fprintf(stderr, "ERROR: Failed to flush archive data; index was not updated\n");

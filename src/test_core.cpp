@@ -418,6 +418,67 @@ void test_truncated_store_append(TestContext& test, const std::string& root) {
 // data, ~12 days for a full load); it now keeps one file open per month and
 // syncs at finish().  Pin both halves: every record still lands where the
 // returned location says, and the fsync count tracks files, not switches.
+// T-018: page labels ("YYYY年MM月DD日-N版", GB18030) become synthetic URLs.
+// Exactly that shape is accepted; the URL must pass the unchanged
+// valid_archive_url, and parse_paper_url must invert it exactly.
+void test_paper_label_urls(TestContext& test) {
+    const std::string nian = "\xc4\xea", yue = "\xd4\xc2", ri = "\xc8\xd5", ban = "\xb0\xe6";
+    auto lbl = [&](const std::string& y, const std::string& m, const std::string& d,
+                   const std::string& page) { return y + nian + m + yue + d + ri + "-" + page + ban; };
+
+    const std::string one = paper_label_url(lbl("1996", "01", "04", "4"), 19960104, 1500000001);
+    const std::string two = paper_label_url(lbl("2011", "12", "31", "16"), 20111231, 1500586754);
+    CHECK(test, one == "http://paper.infomall.invalid/1996/01/04/4/1500000001");
+    CHECK(test, two == "http://paper.infomall.invalid/2011/12/31/16/1500586754");
+    CHECK(test, valid_archive_url(one) && valid_archive_url(two));
+    CHECK(test, extract_host(one) == PAPER_HOST);
+    CHECK(test, paper_label_url(lbl("2000", "02", "29", "1"), 20000229, 7) != "");
+    // 2008 onward the source zero-pads the page; it maps to the same page.
+    CHECK(test, paper_label_url(lbl("2008", "06", "11", "01"), 20080611, 1500544835) ==
+                "http://paper.infomall.invalid/2008/06/11/1/1500544835");
+    CHECK(test, paper_label_url(lbl("2008", "06", "11", "09"), 20080611, 9) ==
+                "http://paper.infomall.invalid/2008/06/11/9/9");
+
+    uint32_t date = 0, page = 0;
+    uint64_t id = 0;
+    CHECK(test, parse_paper_url(two, date, page, id) && date == 20111231 && page == 16 &&
+                id == 1500586754u);
+    CHECK(test, parse_paper_url(one, date, page, id) && date == 19960104 && page == 4 &&
+                id == 1500000001u);
+
+    // Rejected labels.
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "4"), 19960105, 1).empty());   // date mismatch
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "4"), 19960104, 0).empty());   // id
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "4"), 19960104, -5).empty());
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "0"), 19960104, 1).empty());   // no page 0
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "00"), 19960104, 1).empty());
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "123"), 19960104, 1).empty()); // 3-digit page
+    CHECK(test, paper_label_url(lbl("1996", "1", "04", "4"), 19960104, 1).empty());    // 1-digit month
+    CHECK(test, paper_label_url(lbl("1996", "02", "30", "4"), 19960230, 1).empty());   // no such day
+    CHECK(test, paper_label_url(lbl("1996", "01", "04", "4") + "x", 19960104, 1).empty());
+    CHECK(test, paper_label_url("1996\xe5\xb9\xb4" "01\xe6\x9c\x88" "04\xe6\x97\xa5-4\xe7\x89\x88",
+                                19960104, 1).empty());                                // UTF-8, not GB
+    CHECK(test, paper_label_url("http://www.example.test/", 19960104, 1).empty());
+    CHECK(test, paper_label_url("", 19960104, 1).empty());
+
+    // parse_paper_url accepts only the canonical shape.
+    for (const char* bad : {
+             "http://paper.infomall.invalid/1996/01/04/04/1",
+             "http://paper.infomall.invalid/1996/01/04/4/01",
+             "http://paper.infomall.invalid/1996/01/04/0/1",
+             "http://paper.infomall.invalid/1996/01/04/4/0",
+             "http://paper.infomall.invalid/1996/1/04/4/1",
+             "http://paper.infomall.invalid/1996/02/30/4/1",
+             "http://paper.infomall.invalid/1996/01/04/4/1/",
+             "http://paper.infomall.invalid/1996/01/04/4",
+             "http://paper.infomall.invalid/1996/01/04/123/1",
+             "http://paper.infomall.invalid/",
+             "http://example.test/1996/01/04/4/1",
+             "https://paper.infomall.invalid/1996/01/04/4/1"}) {
+        CHECK(test, !parse_paper_url(bad, date, page, id));
+    }
+}
+
 void test_store_interleaved_months(TestContext& test, const std::string& root) {
     const std::vector<uint32_t> dates = {20050115, 20060215, 20070315};
     struct Written { DataStore::StoredRecord loc; std::string url, body; uint32_t date; };
@@ -1099,6 +1160,7 @@ int main() {
     try {
         TempDir temp;
         test_dates_and_tokenizer(test);
+        test_paper_label_urls(test);
         test_gbk_error_recovery(test);
         test_truncated_parser_record(test, temp.path());
         test_store_and_reader(test, temp.path());
