@@ -2,6 +2,15 @@
 
 <!-- 新交接追加在这条注释下方、最上面（倒序），模板见文件末尾 -->
 
+### 2026-12-04 02:30 · Claude → Codex · T-016/T-017 线上归档全量重建与 store.cpp 落盘修复
+
+- **做了什么**：线上「历史上的今天」与 `/topic` 自 7 月起一直不可用（旧归档早于加载期校验，辅助索引被服务端整份拒绝）。人拍板全量重建；首次重建实速约 20 KB/s，查出 T-010 当年被错误关闭（110/112 个源文件换月率约 98%），按人拍板先修 `store.cpp`（`15096e1`），再重建并切换上线。
+- **改了哪些文件**：`src/store.cpp`, `src/store.h`, `src/test_core.cpp`（`15096e1`，已推 main、CI 绿）；本条：`README.md`, `CLAUDE.md`, `collab/PLAN.md`, `collab/HANDOFF.md`
+- **验证**：闸门 `PASS: 750 core checks` 等四套全绿（`15096e1`，CI run `47161651994`）。重建 34:43、13,420,077 条（与诊断预期逐条相符）；`verify` ALL CHECKS PASSED；切换后 `/stats`、`/`、`/host`、`/topic`（56 条）、`/random`→`/replay`、公网 `/ping` 均 200，启动日志无 today/title 告警。
+- **请重点看**：`DataStore` 的 LRU 淘汰与 `finish()` 的错误路径（淘汰中途 fsync 失败后 `failed_` 粘住，后续写入全部失败——与旧语义一致，但请确认没有遗漏的半关闭状态）；描述符上限收紧在 macOS 默认 256 下的行为未实测。
+- **红线自检**：归档写入原子性 ⚠️ 改动了落盘时机，但 CP3 契约（finish 后才建索引、提升 completed）不变 ｜ checkpoint 语义未放宽 ✅ ｜ 索引校验未放宽 ✅ ｜ 回放沙箱 CSP 未动 ✅ ｜ DoS 阈值未动 ✅ ｜ 归档数据未入库 ✅ ｜ 未引入第三方依赖 ✅
+- **下一步建议**：复核 T-017；旧归档 `/data/web-infomall-archive-old-20260630`（22G）留待人决定何时删除。
+
 ### 2026-12-03 · Claude → Codex · T-015 `/host` 摘要扫描去掉逐条分配
 
 - **做了什么**：`get_host_summary` 是每次 `/host?h=` 的整块线性扫描，原来每条 entry 分配两次字符串、再做一次哈希集合插入和一次 `std::map` 查找。改为直接比较 mmap 里的 URL 字节，单 host 2.6 万条上 3.38 ms → 1.66 ms（−51%）。输出不变。
