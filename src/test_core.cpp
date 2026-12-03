@@ -9,6 +9,8 @@
 #include "query.h"
 #include "store.h"
 
+#include <sys/resource.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -409,6 +411,109 @@ void test_truncated_store_append(TestContext& test, const std::string& root) {
         "http://example.test/second", 20240302, "second", "second body");
     CHECK(test, !second.ok);
     CHECK(test, std::filesystem::file_size(path) == size_before);
+}
+
+// Real source files change month on ~98% of consecutive records.  The store
+// used to fsync a file and its directory on every switch (2 per record on real
+// data, ~12 days for a full load); it now keeps one file open per month and
+// syncs at finish().  Pin both halves: every record still lands where the
+// returned location says, and the fsync count tracks files, not switches.
+void test_store_interleaved_months(TestContext& test, const std::string& root) {
+    const std::vector<uint32_t> dates = {20050115, 20060215, 20070315};
+    struct Written { DataStore::StoredRecord loc; std::string url, body; uint32_t date; };
+
+    auto write_interleaved = [&](DataStore& store, int count) {
+        std::vector<Written> out;
+        for (int i = 0; i < count; i++) {
+            const uint32_t date = dates[static_cast<size_t>(i) % dates.size()];
+            const std::string url = "http://interleave.example.test/" + std::to_string(i);
+            const std::string body = "body " + std::to_string(i * 7919);
+            out.push_back({store.write_article(url, date, "t", body), url, body, date});
+        }
+        return out;
+    };
+    auto all_read_back = [&](const std::string& archive, const std::vector<Written>& rows) {
+        ArticleReader reader(archive + "/data");
+        bool ok = true;
+        for (const auto& row : rows) {
+            const auto art = reader.read_article(row.loc.file_path, row.loc.offset, row.loc.size);
+            ok = ok && row.loc.ok && art.valid && art.url == row.url &&
+                 art.body == row.body && art.date == row.date;
+        }
+        return ok;
+    };
+    auto month_bytes = [&](const std::vector<Written>& rows, const std::string& rel) {
+        uint64_t total = 0;
+        for (const auto& row : rows) if (row.loc.file_path == rel) total += row.loc.size;
+        return total;
+    };
+
+    // Default cap: no eviction.  3 data-dir syncs for the new month dirs while
+    // writing, then one file + one directory sync per month at finish.
+    const std::string archive = root + "/interleaved";
+    std::vector<Written> rows;
+    {
+        DataStore store(archive);
+        rows = write_interleaved(store, 300);
+        CHECK(test, store.sync_count() == 3);
+        CHECK(test, store.finish());
+        CHECK(test, store.sync_count() == 9);   // was ~600: 2 per month switch
+        CHECK(test, store.finish());            // idempotent, nothing left to sync
+        CHECK(test, store.sync_count() == 9);
+    }
+    CHECK(test, all_read_back(archive, rows));
+    for (uint32_t date : dates) {
+        const std::string rel = std::to_string(date / 100) + "/data_0001.dat";
+        CHECK(test, std::filesystem::file_size(archive + "/data/" + rel) == month_bytes(rows, rel));
+    }
+
+    // Reopening after finish appends to the same file, after the old bytes.
+    {
+        const std::string rel = std::to_string(dates[0] / 100) + "/data_0001.dat";
+        const auto before = std::filesystem::file_size(archive + "/data/" + rel);
+        DataStore resumed(archive);
+        const auto more = resumed.write_article("http://interleave.example.test/more",
+                                                dates[0], "t", "more");
+        CHECK(test, more.ok && more.file_path == rel &&
+                    static_cast<uint64_t>(more.offset) == before);
+        CHECK(test, resumed.finish());
+    }
+
+    // A cap below the month count forces LRU eviction on nearly every write.
+    // Evicted files are synced on the way out, and reopening must append to
+    // the same file rather than start a new one or overwrite.
+    const std::string evicting = root + "/interleaved-evict";
+    std::vector<Written> evicted_rows;
+    {
+        DataStore store(evicting, 2);
+        CHECK(test, store.max_open_files() == 2);
+        evicted_rows = write_interleaved(store, 60);
+        CHECK(test, store.finish());
+        CHECK(test, store.sync_count() > 9);
+    }
+    CHECK(test, all_read_back(evicting, evicted_rows));
+    for (uint32_t date : dates) {
+        const std::string month_dir = evicting + "/data/" + std::to_string(date / 100);
+        size_t files = 0;
+        for (const auto& item : std::filesystem::directory_iterator(month_dir)) {
+            (void)item;
+            files++;
+        }
+        const std::string rel = std::to_string(date / 100) + "/data_0001.dat";
+        CHECK(test, files == 1);
+        CHECK(test, std::filesystem::file_size(evicting + "/data/" + rel) ==
+                    month_bytes(evicted_rows, rel));
+    }
+
+    // An absurd cap is clamped to what the descriptor limit allows.
+    {
+        DataStore huge(root + "/interleaved-cap", size_t{1} << 30);
+        struct rlimit limit = {};
+        CHECK(test, getrlimit(RLIMIT_NOFILE, &limit) == 0);
+        CHECK(test, limit.rlim_cur == RLIM_INFINITY ||
+                    huge.max_open_files() + 64 <= limit.rlim_cur);
+        CHECK(test, huge.max_open_files() >= 1);
+    }
 }
 
 void test_corrupt_shard(TestContext& test, const std::string& root) {
@@ -999,6 +1104,7 @@ int main() {
         test_store_and_reader(test, temp.path());
         test_uncreatable_store(test, temp.path());
         test_truncated_store_append(test, temp.path());
+        test_store_interleaved_months(test, temp.path());
         test_corrupt_shard(test, temp.path());
         test_v2_shard_validation_and_legacy_dates(test, temp.path());
         test_invalid_date_aggregate_visibility(test, temp.path());
