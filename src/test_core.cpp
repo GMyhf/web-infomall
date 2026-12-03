@@ -16,6 +16,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -865,6 +866,129 @@ void test_query_index_roundtrip(TestContext& test, const std::string& root) {
 
 }  // namespace
 
+// get_host_summary / get_host_urls compare URLs in place (url_host_equals,
+// string views into the URL pool) instead of allocating two strings per entry.
+// Pin that the allocation-free comparison means exactly what extract_host
+// meant, and that de-duplication within a url_hash run still sees URLs that
+// are not adjacent -- the collision case the old hash set handled for free.
+void test_host_scan_without_allocation(TestContext& test, const std::string& root) {
+    const std::vector<std::string> samples = {
+        "http://Mixed.Example.TEST/a", "https://mixed.example.test:8080/p",
+        "HTTP://mixed.example.test?q=1", "http://mixed.example.test",
+        "mixed.example.test/no-scheme", "http://mixed.example.test.evil/x",
+        "http://", "https://", "",
+        std::string("http://mixed.exa\0mple.test/nul", 30),
+    };
+    for (const auto& url : samples) {
+        const std::string expected = extract_host(url);
+        CHECK(test, url_host_equals(url, expected));
+        CHECK(test, url_host_equals(url, "mixed.example.test") ==
+                    (expected == "mixed.example.test"));
+    }
+    CHECK(test, url_host_equals(samples[0], "mixed.example.test"));
+    CHECK(test, !url_host_equals(samples[5], "mixed.example.test"));
+    CHECK(test, !url_host_equals(samples[9], "mixed.example.test"));
+    CHECK(test, extract_host(samples[9]) == "mixed.exa");   // stops at NUL, as c_str() did
+
+    const std::string archive = root + "/host-scan";
+    const std::string index_dir = archive + "/index";
+    std::filesystem::create_directories(index_dir);
+    const std::string host = "mixed.example.test";
+    const std::string upper = "http://Mixed.Example.TEST/a";   // host differs only in case
+    const std::string port = "https://mixed.example.test:8080/p";
+    const std::string col_b = "http://mixed.example.test/collide-b";
+    const std::string col_c = "http://mixed.example.test/collide-c";
+    const std::string foreign = "http://mixed.example.test.evil/x";
+
+    // Pool order is irrelevant to the query; entries carry their own offsets.
+    std::string pool;
+    auto add = [&](const std::string& url, uint32_t date) {
+        UrlIndexEntry entry = make_v2_entry(url, date, static_cast<uint32_t>(pool.size()));
+        pool += url;
+        return entry;
+    };
+    std::vector<UrlIndexEntry> entries = {
+        add(upper, 20050301), add(upper, 20040301),
+        add(port, 20050201),
+        add(foreign, 20050101),
+    };
+    // A forced url_hash collision.  Within one hash, entries sort by date
+    // descending, so B appears on both sides of C: B, C, B.
+    const uint64_t shared_hash = 0x5EED5EED5EED5EEDull;
+    for (auto entry : {add(col_b, 20050103), add(col_c, 20050102), add(col_b, 20040101)}) {
+        entry.url_hash = shared_hash;
+        entries.push_back(entry);
+    }
+    std::sort(entries.begin(), entries.end(), [](const UrlIndexEntry& a, const UrlIndexEntry& b) {
+        return a.url_hash != b.url_hash ? a.url_hash < b.url_hash : a.crawl_date > b.crawl_date;
+    });
+    const std::vector<HostBlock> hosts = {
+        make_host_block(host, 0, static_cast<uint32_t>(entries.size()))};
+    char shard_name[32];
+    snprintf(shard_name, sizeof(shard_name), "/url_%02d.idx", shard_for_host(host));
+    CHECK(test, write_v2_shard(index_dir + shard_name, hosts, entries, pool));
+
+    QueryEngine query(archive + "/data", index_dir);
+    CHECK(test, query.init());
+
+    const auto summary = query.get_host_summary("Mixed.Example.Test");
+    CHECK(test, summary.record_count == 6);        // everything but the foreign host
+    CHECK(test, summary.unique_url_count == 4);    // upper, port, B, C
+    CHECK(test, summary.date_min == 20040101 && summary.date_max == 20050301);
+    CHECK(test, summary.year_counts.size() == 2);
+    CHECK(test, summary.year_counts.count(2004) && summary.year_counts.at(2004) == 2);
+    CHECK(test, summary.year_counts.count(2005) && summary.year_counts.at(2005) == 4);
+
+    const auto urls = query.get_host_urls(host, 100);
+    std::set<std::string> listed;
+    for (const auto& item : urls) listed.insert(item.url);
+    CHECK(test, urls.size() == 4);
+    CHECK(test, (listed == std::set<std::string>{upper, port, col_b, col_c}));
+    CHECK(test, query.get_host_urls(host, 1).size() == 1);
+
+    // The same collision on a v1 shard, where URLs come from the data files
+    // through one reused scratch string rather than from a stable pool.  A view
+    // kept into that scratch would be overwritten by the next entry; no other
+    // test opens a v1 shard at all.
+    const std::string v1_archive = root + "/host-scan-v1";
+    const std::string v1_index = v1_archive + "/index";
+    std::filesystem::create_directories(v1_index);
+    struct V1Record { std::string url; uint32_t date; };
+    const std::vector<V1Record> v1_records = {   // hash-run order: date descending
+        {col_b, 20050301}, {col_c, 20050201}, {col_b, 20040101}};
+    std::vector<UrlIndexEntry> v1_entries;
+    for (const auto& record : v1_records) {
+        const std::string month_dir = v1_archive + "/data/" + std::to_string(record.date / 100);
+        std::filesystem::create_directories(month_dir);
+        CHECK(test, write_uncompressed_article(month_dir + "/data_0001.dat", record.url,
+                                               record.date, "t", "b"));
+        UrlIndexEntry entry = make_v2_entry(record.url, record.date, 0,
+            static_cast<uint16_t>(ArticleRecord::HEADER_SIZE + record.url.size() + 2));
+        entry.url_hash = shared_hash;
+        v1_entries.push_back(entry);
+    }
+    const std::string v1_path = v1_index + shard_name;
+    CHECK(test, write_v2_shard(v1_path, {make_host_block(host, 0, 3)}, v1_entries, ""));
+    {
+        std::fstream patch(v1_path, std::ios::binary | std::ios::in | std::ios::out);
+        const uint32_t v1_magic = SHARD_MAGIC_V1;
+        patch.write(reinterpret_cast<const char*>(&v1_magic), sizeof(v1_magic));
+        CHECK(test, patch.good());
+    }
+    QueryEngine v1_query(v1_archive + "/data", v1_index);
+    CHECK(test, v1_query.init());
+    const auto v1_summary = v1_query.get_host_summary(host);
+    CHECK(test, v1_summary.record_count == 3);
+    CHECK(test, v1_summary.unique_url_count == 2);
+    // Exact lookups re-hash the URL and so cannot reach a forced collision;
+    // the listing scans the block the same way the summary does.
+    const auto v1_urls = v1_query.get_host_urls(host, 100);
+    std::set<std::string> v1_listed;
+    for (const auto& item : v1_urls) v1_listed.insert(item.url);
+    CHECK(test, v1_urls.size() == 2);
+    CHECK(test, (v1_listed == std::set<std::string>{col_b, col_c}));
+}
+
 int main() {
     TestContext test;
     try {
@@ -881,6 +1005,7 @@ int main() {
         test_corrupt_input_red_team(test, temp.path());
         test_empty_shard_compatibility(test, temp.path());
         test_deep_block_binary_search(test, temp.path());
+        test_host_scan_without_allocation(test, temp.path());
         test_query_index_roundtrip(test, temp.path());
     } catch (const std::exception& error) {
         fprintf(stderr, "FAIL: unexpected exception: %s\n", error.what());

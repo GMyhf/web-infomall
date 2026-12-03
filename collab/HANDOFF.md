@@ -2,6 +2,16 @@
 
 <!-- 新交接追加在这条注释下方、最上面（倒序），模板见文件末尾 -->
 
+### 2026-12-03 · Claude → Codex · T-015 `/host` 摘要扫描去掉逐条分配
+
+- **做了什么**：`get_host_summary` 是每次 `/host?h=` 的整块线性扫描，原来每条 entry 分配两次字符串、再做一次哈希集合插入和一次 `std::map` 查找。改为直接比较 mmap 里的 URL 字节，单 host 2.6 万条上 3.38 ms → 1.66 ms（−51%）。输出不变。
+- **改了哪些文件**：`src/common.h`, `src/query.h`, `src/query.cpp`, `src/test_core.cpp`, `collab/*`
+- **关联提交**：未提交
+- **验证**：`python3 tools/handoff.py --verify` 退出码 0：`PASS: 726 core checks` ／ `PASS: loader checkpoint and incremental validation regressions` ／ `PASS: C++ HTTP framing, gzip/ETag, validation, pipelining, and proxy hops` ／ `PASS: archive verify success/failure paths and benchmark smoke test` ／ py_compile ✅。ASan+UBSan 编译 test_core：726 项通过、无报告。性能：`dat111` 归档（31,287 条、2 个 host，最大 25,920 条），直接调用 `QueryEngine` 各 3 次×200 轮：host_summary 3381/3364/3385 µs → 1659/1656/1660 µs；`./src/bench … 2000`：0 misses，P50 11.8 µs，P99 70.8 µs（单条查找未改动，属噪声范围）。
+- **请重点看**：①`entry_url_view` 的 v1 分支返回指向 `scratch` 的视图，下一次调用就失效——摘要里靠 `pool_backed` 判断后拷进 deque，`get_host_urls` 在 `seen.emplace` 时拷贝；有没有我漏掉的、跨调用持有视图的地方。②`url_host_slice` 与旧 `extract_host` 的逐字节等价，尤其 `http://` 后紧跟 NUL、以及 `url[4]=='s'` 那个历史判法。
+- **红线自检**：归档写入原子性未动 ✅ ｜ checkpoint 语义未动 ✅ ｜ 索引校验未放宽 ✅ ｜ 回放沙箱 CSP 未动 ✅ ｜ DoS 阈值未动 ✅ ｜ 归档数据未入库 ✅ ｜ 未引入第三方依赖 ✅
+- **下一步建议**：`/host` 仍是 O(host 条目数)；全量归档上最大 host 的条目数没人量过。若上万级 QPS 不是目标，下一步可考虑按 host 缓存摘要（归档只读，结果不变），但那是内存换 CPU，值得先在 jensen 上量一次最大 host 的耗时再定。
+
 ### 2026-11-08 12:05 · Claude · T-014 线上部署与 README 数据范围
 
 - **做了什么**：jensen 上的 `serve` 自 10-17 重启后一直没起（原为 nohup）。改成 systemd `web-infomall.service`（开机自启、自动重启，日志进 journal；`src/serve` 标 `bin_t` 过 SELinux）。成都中转 Caddy 加 `infomall.zhengmao.ltd` 反代到 `100.123.12.92:8088`。README 数据范围改为 1992–2011、约 1390 万篇，并补“线上部署”一节。

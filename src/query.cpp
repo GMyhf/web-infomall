@@ -9,6 +9,7 @@
 
 #include "query.h"
 #include <cerrno>
+#include <deque>
 #include <random>
 #include <thread>
 
@@ -390,6 +391,17 @@ std::string QueryEngine::get_entry_url(const UrlIndexEntry& ent, int sid) {
     return buf.url;
 }
 
+std::string_view QueryEngine::entry_url_view(const UrlIndexEntry& ent, int sid,
+                                             std::string& scratch) {
+    auto& shard = shards_[sid];
+    if (shard.is_v2 && shard.url_pool) {
+        if (ent.url_len == 0 || !entry_in_pool(ent, shard.header->url_pool_size)) return {};
+        return std::string_view(shard.url_pool + ent.url_offset, ent.url_len);
+    }
+    scratch = get_entry_url(ent, sid);
+    return scratch;
+}
+
 static std::pair<uint32_t, uint32_t> find_host_range(
         const HostBlock* hosts, uint32_t count, const std::string& host) {
     char key[HOST_HASH_LEN] = {};
@@ -428,6 +440,7 @@ ArticleReader::Article QueryEngine::get_page(const std::string& url, uint32_t da
     const UrlIndexEntry* best = nullptr;
     uint64_t best_diff = UINT64_MAX;
     int64_t requested_day = crawl_date_ordinal(date);
+    std::string scratch;
 
     for (uint32_t h = range.first; h < range.second; h++) {
         const HostBlock& hb = shard.hosts[h];
@@ -438,7 +451,7 @@ ArticleReader::Article QueryEngine::get_page(const std::string& url, uint32_t da
         uint32_t idx = static_cast<uint32_t>(first - block);
         while (idx < hb.entry_count && block[idx].url_hash == hash) {
             const UrlIndexEntry& ent = block[idx++];
-            if (get_entry_url(ent, sid) != url) continue;
+            if (entry_url_view(ent, sid, scratch) != url) continue;
             if (date == 0) {
                 if (!best || ent.crawl_date > best->crawl_date) best = &ent;
                 continue;
@@ -477,6 +490,7 @@ std::vector<QueryEngine::Version> QueryEngine::get_versions(const std::string& u
     uint64_t hash = ::url_hash(url);
     auto range = find_host_range(shard.hosts, shard.header->host_count, host);
     std::map<uint32_t, int, std::greater<uint32_t>> counts;
+    std::string scratch;
     for (uint32_t h = range.first; h < range.second; h++) {
         const HostBlock& hb = shard.hosts[h];
         const UrlIndexEntry* block = shard.entries + hb.first_entry;
@@ -485,7 +499,7 @@ std::vector<QueryEngine::Version> QueryEngine::get_versions(const std::string& u
         uint32_t idx = static_cast<uint32_t>(first - block);
         while (idx < hb.entry_count && block[idx].url_hash == hash) {
             const UrlIndexEntry& ent = block[idx++];
-            if (get_entry_url(ent, sid) == url) counts[ent.crawl_date]++;
+            if (entry_url_view(ent, sid, scratch) == url) counts[ent.crawl_date]++;
         }
     }
     for (const auto& item : counts) vers.push_back({item.first, item.second});
@@ -534,6 +548,7 @@ std::vector<QueryEngine::UrlWithDate> QueryEngine::get_host_urls(
 
     auto range = find_host_range(shard.hosts, shard.header->host_count, normalized_host);
     std::unordered_set<std::string> seen;
+    std::string scratch;
     for (uint32_t h = range.first; h < range.second &&
          urls.size() < static_cast<size_t>(limit); h++) {
         const HostBlock& hb = shard.hosts[h];
@@ -541,9 +556,10 @@ std::vector<QueryEngine::UrlWithDate> QueryEngine::get_host_urls(
         for (uint32_t i = 0; i < hb.entry_count &&
              urls.size() < static_cast<size_t>(limit); i++) {
             const UrlIndexEntry& ent = block[i];
-            std::string url = get_entry_url(ent, sid);
-            if (!url.empty() && extract_host(url) == normalized_host && seen.insert(url).second)
-                urls.push_back({std::move(url), ent.crawl_date});
+            std::string_view url = entry_url_view(ent, sid, scratch);
+            if (url.empty() || !url_host_equals(url, normalized_host)) continue;
+            auto inserted = seen.emplace(url);
+            if (inserted.second) urls.push_back({*inserted.first, ent.crawl_date});
         }
     }
     return urls;
@@ -560,32 +576,48 @@ QueryEngine::HostSummary QueryEngine::get_host_summary(const std::string& host) 
     auto range = find_host_range(shard.hosts, shard.header->host_count, normalized_host);
     uint64_t current_hash = 0;
     bool have_hash = false;
-    std::unordered_set<std::string> urls_for_hash;
+    // Distinct URLs seen under the current url_hash.  Entries are sorted by
+    // hash, so this holds one URL except on a hash collision; a linear scan
+    // beats hashing the URL again.  Views into the mmap'd pool stay valid;
+    // v1 URLs are copied into `owned` (a deque never moves its elements).
+    std::vector<std::string_view> urls_for_hash;
+    std::deque<std::string> owned;
+    std::string scratch;
+    const bool pool_backed = shard.is_v2 && shard.url_pool;
+    std::vector<uint64_t> per_year(10000, 0);  // valid_crawl_date bounds year to 1..9999
 
     for (uint32_t h = range.first; h < range.second; h++) {
         const HostBlock& hb = shard.hosts[h];
         const UrlIndexEntry* block = shard.entries + hb.first_entry;
         for (uint32_t i = 0; i < hb.entry_count; i++) {
             const UrlIndexEntry& ent = block[i];
-            std::string url = get_entry_url(ent, sid);
-            if (url.empty() || extract_host(url) != normalized_host) continue;
+            std::string_view url = entry_url_view(ent, sid, scratch);
+            if (url.empty() || !url_host_equals(url, normalized_host)) continue;
             summary.record_count++;
             if (!have_hash || ent.url_hash != current_hash) {
                 urls_for_hash.clear();
+                owned.clear();
                 current_hash = ent.url_hash;
                 have_hash = true;
             }
-            if (urls_for_hash.insert(url).second) {
+            if (std::find(urls_for_hash.begin(), urls_for_hash.end(), url) ==
+                urls_for_hash.end()) {
+                if (!pool_backed) url = owned.emplace_back(url);
+                urls_for_hash.push_back(url);
                 summary.unique_url_count++;
             }
             if (valid_crawl_date(ent.crawl_date)) {
                 if (summary.date_min == 0 || ent.crawl_date < summary.date_min)
                     summary.date_min = ent.crawl_date;
                 if (ent.crawl_date > summary.date_max) summary.date_max = ent.crawl_date;
-                summary.year_counts[ent.crawl_date / 10000]++;
+                per_year[ent.crawl_date / 10000]++;
             }
         }
     }
+    // A flat per-year array, folded into the map once: a std::map lookup per
+    // entry was a measurable share of this scan on a large host.
+    for (uint32_t year = 1; year < per_year.size(); year++)
+        if (per_year[year]) summary.year_counts.emplace(year, per_year[year]);
     return summary;
 }
 
@@ -887,6 +919,7 @@ ArticleReader::Article QueryEngine::get_page_by_date(const std::string& url, uin
 
     uint64_t hash = ::url_hash(url);
     auto range = find_host_range(shard.hosts, shard.header->host_count, host);
+    std::string scratch;
     for (uint32_t h = range.first; h < range.second; h++) {
         const HostBlock& hb = shard.hosts[h];
         const UrlIndexEntry* block = shard.entries + hb.first_entry;
@@ -895,7 +928,7 @@ ArticleReader::Article QueryEngine::get_page_by_date(const std::string& url, uin
         uint32_t idx = static_cast<uint32_t>(first - block);
         while (idx < hb.entry_count && block[idx].url_hash == hash) {
             const UrlIndexEntry& ent = block[idx++];
-            if (ent.crawl_date == date && get_entry_url(ent, sid) == url) {
+            if (ent.crawl_date == date && entry_url_view(ent, sid, scratch) == url) {
                 return reader_.read_article(data_path(ent.crawl_date, ent.reserved),
                                             ent.file_offset, ent.record_size);
             }

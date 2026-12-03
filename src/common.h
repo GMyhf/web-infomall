@@ -207,7 +207,7 @@ inline int shard_for_host(const std::string& host) {
 
 // ── URL Helpers ───────────────────────────────────────────────
 
-inline bool has_http_scheme(const std::string& url) {
+inline bool has_http_scheme(std::string_view url) {
     auto starts_with_ci = [&](const char* prefix, size_t len) {
         if (url.size() < len) return false;
         for (size_t i = 0; i < len; i++) {
@@ -218,14 +218,34 @@ inline bool has_http_scheme(const std::string& url) {
     return starts_with_ci("http://", 7) || starts_with_ci("https://", 8);
 }
 
-inline std::string extract_host(const std::string& url) {
-    const char* start = url.c_str();
+// The host part of a URL, as written (not lowercased).  Stops at the first
+// '/', ':', '?' or NUL, exactly like the historical c_str() scan did.
+inline std::string_view url_host_slice(std::string_view url) {
+    size_t start = 0;
     if (url.size() >= 7 && has_http_scheme(url))
-        start += (url.size() >= 8 &&
-                  std::tolower(static_cast<unsigned char>(url[4])) == 's' ? 8 : 7);
-    const char* end = start;
-    while (*end && *end != '/' && *end != ':' && *end != '?') end++;
-    std::string host(start, end - start);
+        start = (url.size() >= 8 &&
+                 std::tolower(static_cast<unsigned char>(url[4])) == 's' ? 8 : 7);
+    size_t end = start;
+    while (end < url.size() && url[end] && url[end] != '/' && url[end] != ':' &&
+           url[end] != '?') end++;
+    return url.substr(start, end - start);
+}
+
+// extract_host(url) == lowercase_host, without allocating.  Hot paths scan
+// every entry of a host block; on a large host that was two heap allocations
+// per entry.
+inline bool url_host_equals(std::string_view url, std::string_view lowercase_host) {
+    std::string_view host = url_host_slice(url);
+    if (host.size() != lowercase_host.size()) return false;
+    for (size_t i = 0; i < host.size(); i++) {
+        if (static_cast<char>(std::tolower(static_cast<unsigned char>(host[i]))) !=
+            lowercase_host[i]) return false;
+    }
+    return true;
+}
+
+inline std::string extract_host(const std::string& url) {
+    std::string host(url_host_slice(url));
     // Lowercase (safe for signed char by casting to unsigned char)
     std::transform(host.begin(), host.end(), host.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });

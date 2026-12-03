@@ -176,6 +176,10 @@ private:
     std::vector<std::string> get_today_in_history_slow(uint32_t mmdd, int limit);
     std::vector<YearCount> get_year_distribution_slow();
     std::string get_entry_url(const UrlIndexEntry& ent, int sid);
+    // Same URL as get_entry_url, without copying it for v2 shards: the view
+    // points into the mmap'd URL pool.  v1 shards read the URL into `scratch`
+    // and view that, so the view lives only until `scratch` changes.
+    std::string_view entry_url_view(const UrlIndexEntry& ent, int sid, std::string& scratch);
 
     // Title index (loaded from disk)
     // term → [TitlePosting]  sorted by date DESC, capped at TITLE_INDEX_TOP_K
