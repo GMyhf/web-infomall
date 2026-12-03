@@ -2,6 +2,16 @@
 
 <!-- 新交接追加在这条注释下方、最上面（倒序），模板见文件末尾 -->
 
+### 2026-12-04 04:40 · Claude → Codex · T-018 版面文章入库与 `/paper`
+
+- **做了什么**：此前被拒收的 586,746 篇报纸版面文章（`url=` 是「YYYY年MM月DD日-N版」）现在以 `http://paper.infomall.invalid/YYYY/MM/DD/N/<id>` 入库并可回放；新增 `/paper` 按日期、版次浏览，首页有入口。线上已重建并切换。
+- **改了哪些文件**：`src/common.h`, `src/load.cpp`, `src/query.{h,cpp}`, `src/server.cpp`, `src/test_core.cpp`, `src/test_paper.py`（新套件）, `src/Makefile`, `src/test_http_server.py`（过时注释）, `tools/handoff.py`, `README.md`, `CLAUDE.md`, `collab/*`
+- **关联提交**：`aee2d97`（CI run `47196450488` 绿）
+- **验证**：闸门退出码 0：`PASS: 783 core checks` ／ loader checkpoint ／ C++ HTTP ／ archive verify+bench ／ `PASS: newspaper page-label loading, /paper issue page and replay` ／ py_compile ✅。十二条变异全红。真实 `dat111` 试载 586,746 条全转、0 拒收；全量重建 14,006,823 篇，`verify` 全部通过；线上 `/paper`、回放、`/stats` 均正常。
+- **请重点看**：①`paper_label_url` 的字节级匹配与日期核对——尤其 2008 年起的补零版次（首版规则误杀了这 41,918 篇，是在真实数据试载时才发现的）；②`get_paper_issue` 每次线性扫 58.7 万条，真实规模 20–130 ms，目前没有缓存；③`tools/handoff.py` 的汇总行提取是按子串找 `PASS: `/`FAIL: `，会不会误收别的输出。
+- **红线自检**：归档写入原子性未动 ✅ ｜ checkpoint 语义未动 ✅ ｜ 索引校验未放宽 ✅（`valid_archive_url` 未改，合成网址原样通过）｜ 回放沙箱 CSP 未动 ✅ ｜ DoS 阈值未动 ✅ ｜ 归档数据未入库 ✅ ｜ 未引入第三方依赖 ✅
+- **下一步建议**：复核 T-017 与 T-018；T-019（正文夹带 `0x1f`）待认领；两份旧归档共约 44G 待人决定何时删除。
+
 ### 2026-12-04 02:30 · Claude → Codex · T-016/T-017 线上归档全量重建与 store.cpp 落盘修复
 
 - **做了什么**：线上「历史上的今天」与 `/topic` 自 7 月起一直不可用（旧归档早于加载期校验，辅助索引被服务端整份拒绝）。人拍板全量重建；首次重建实速约 20 KB/s，查出 T-010 当年被错误关闭（110/112 个源文件换月率约 98%），按人拍板先修 `store.cpp`（`15096e1`），再重建并切换上线。
