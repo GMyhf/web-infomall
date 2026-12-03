@@ -421,6 +421,113 @@ void test_truncated_store_append(TestContext& test, const std::string& root) {
 // T-018: page labels ("YYYY年MM月DD日-N版", GB18030) become synthetic URLs.
 // Exactly that shape is accepted; the URL must pass the unchanged
 // valid_archive_url, and parse_paper_url must invert it exactly.
+// T-019: a stray 0x1f inside a field used to split its record: the record
+// was kept cut short and the rest dropped as "malformed".  33,395 such
+// fragments sit across the real sources.  A fragment is now joined back onto
+// the record before it, with the 0x1f it was split on, and errors that remain
+// say where they are: byte offset and the last good id before them.
+void test_parser_split_records(TestContext& test, const std::string& root) {
+    auto rec = [](const std::string& id, const std::string& title, const std::string& body) {
+        return "id=" + id + "\x1e\ntime=20240101\x1e\nurl=http://example.test/" + id +
+               "\x1e\ntitle=" + title + "\x1e\nbody=" + body + "\x1e\n\x1f\n";
+    };
+    auto write = [](const std::string& path, const std::string& data) {
+        std::ofstream output(path, std::ios::binary);
+        output.write(data.data(), static_cast<std::streamsize>(data.size()));
+    };
+    struct Seen { int id; std::string title, body; };
+    auto parse = [](const std::string& path, int max, ArticleParser& parser) {
+        std::vector<Seen> seen;
+        parser.parse_file(path.c_str(), max, [&](const auto& art) {
+            seen.push_back({art.id, art.title, art.body});
+        });
+        return seen;
+    };
+
+    // Split body (0x1f then newline, as in the sources), split title, and one
+    // record split twice.  All come back whole; nothing is an error.
+    const std::string body8 = std::string("before\x1f") + "\nafter";
+    const std::string title9 = std::string("head\x1f") + "tail";
+    const std::string body10 = std::string("a\x1f") + "b\x1f" + "c";
+    const std::string joined = rec("7", "t", "fine") + rec("8", "t", body8) +
+                               rec("9", title9, "fine") + rec("10", "t", body10) +
+                               rec("11", "t", "fine");
+    const std::string path = root + "/split.dat";
+    write(path, joined);
+    ArticleParser parser;
+    auto seen = parse(path, 0, parser);
+    CHECK(test, seen.size() == 5);
+    if (seen.size() == 5) {
+        CHECK(test, seen[0].id == 7 && seen[4].id == 11);
+        CHECK(test, seen[1].id == 8 && seen[1].body == body8);
+        CHECK(test, seen[2].id == 9 && seen[2].title == title9 && seen[2].body == "fine");
+        CHECK(test, seen[3].id == 10 && seen[3].body == body10);
+    }
+    CHECK(test, parser.errors().empty());
+    CHECK(test, parser.rejoined() == 4);
+
+    // --max with one record of lookahead: the second record still comes back
+    // whole, and parsing stops there.
+    ArticleParser limited;
+    auto first_two = parse(path, 2, limited);
+    CHECK(test, first_two.size() == 2 && first_two[1].body == body8);
+
+    // A record that is malformed on its own is still reported, with where.
+    const std::string good = rec("7", "t", "fine");
+    const std::string no_url = "id=8\x1e\ntime=20240101\x1e\ntitle=t\x1e\nbody=b\x1e\n\x1f\n";
+    write(path, good + no_url + rec("9", "t", "fine"));
+    ArticleParser located;
+    seen = parse(path, 0, located);
+    CHECK(test, seen.size() == 2);
+    CHECK(test, located.errors().size() == 1);
+    if (located.errors().size() == 1) {
+        const std::string& message = located.errors()[0];
+        CHECK(test, message.find("Skipping malformed record") == 0);
+        // The record starts after "\x1f\n": the offset skips the newline.
+        CHECK(test, message.find(" at byte " + std::to_string(good.size()) + " of " + path) !=
+                    std::string::npos);
+        CHECK(test, message.find("(after id=7)") != std::string::npos);
+    }
+
+    // Offsets stay right across read-chunk boundaries.
+    std::string big;
+    int next_id = 100;
+    while (big.size() < 9u * 1024 * 1024)   // parser reads 4 MiB chunks: crosses two boundaries
+        big += rec(std::to_string(next_id++), "t", std::string(4000, 'x'));
+    const size_t big_at = big.size();
+    big += no_url + rec(std::to_string(next_id), "t", "fine");
+    const std::string big_path = root + "/split-big.dat";
+    write(big_path, big);
+    ArticleParser big_parser;
+    parse(big_path, 0, big_parser);
+    CHECK(test, big_parser.errors().size() == 1);
+    if (big_parser.errors().size() == 1)
+        CHECK(test, big_parser.errors()[0].find(" at byte " + std::to_string(big_at) + " ") !=
+                    std::string::npos);
+
+    // A fragment with no record before it cannot be placed.
+    write(path, std::string("junk") + "\x1f\n" + good);
+    ArticleParser headless;
+    seen = parse(path, 0, headless);
+    CHECK(test, seen.size() == 1 && headless.errors().size() == 1);
+    if (headless.errors().size() == 1)
+        CHECK(test, headless.errors()[0].find("no record header at byte 0 ") != std::string::npos);
+
+    // The last record split, and the file then ends without a separator: its
+    // real end is missing, so it is dropped as truncated, not emitted cut.
+    const std::string truncated_tail = "id=8\x1e\ntime=20240101\x1e\nurl=http://example.test/8"
+                                       "\x1e\ntitle=t\x1e\nbody=cut\x1f" "more";
+    write(path, good + truncated_tail);
+    ArticleParser truncated;
+    seen = parse(path, 0, truncated);
+    CHECK(test, seen.size() == 1 && seen[0].id == 7);
+    CHECK(test, truncated.errors().size() == 1);
+    if (truncated.errors().size() == 1)
+        CHECK(test, truncated.errors()[0].find("truncated final record") != std::string::npos &&
+                    truncated.errors()[0].find(" at byte " + std::to_string(good.size()) + " ") !=
+                        std::string::npos);
+}
+
 void test_paper_label_urls(TestContext& test) {
     const std::string nian = "\xc4\xea", yue = "\xd4\xc2", ri = "\xc8\xd5", ban = "\xb0\xe6";
     auto lbl = [&](const std::string& y, const std::string& m, const std::string& d,
@@ -1163,6 +1270,7 @@ int main() {
         test_paper_label_urls(test);
         test_gbk_error_recovery(test);
         test_truncated_parser_record(test, temp.path());
+        test_parser_split_records(test, temp.path());
         test_store_and_reader(test, temp.path());
         test_uncreatable_store(test, temp.path());
         test_truncated_store_append(test, temp.path());

@@ -736,6 +736,7 @@ int main(int argc, char** argv) {
         int file_count = 0;
         double t1 = elapsed();
         size_t errors_before = parser.errors().size();
+        const uint64_t rejoined_before = parser.rejoined();
         bool stopped_at_limit = false;
         bool validation_error = false;
 
@@ -814,6 +815,19 @@ int main(int argc, char** argv) {
 
         stopped_at_limit = max_articles > 0 && parsed >= requested;
         bool parse_error = parser.errors().size() != errors_before;
+        if (parser.rejoined() != rejoined_before)
+            fprintf(stderr, "NOTE: dat%d: rejoined %llu field fragments split by a stray 0x1f byte\n",
+                    fidx, static_cast<unsigned long long>(parser.rejoined() - rejoined_before));
+        if (parse_error) {
+            // Name each problem: "a read/parse error" alone sent the T-019
+            // investigation to a hand-written scanner over the raw file.
+            const size_t new_errors = parser.errors().size() - errors_before;
+            const size_t shown = std::min<size_t>(new_errors, 20);
+            for (size_t e = 0; e < shown; e++)
+                fprintf(stderr, "PARSE: %s\n", parser.errors()[errors_before + e].c_str());
+            if (new_errors > shown)
+                fprintf(stderr, "PARSE: ... and %zu more in dat%d\n", new_errors - shown, fidx);
+        }
         bool source_error = parse_error || validation_error || parsed == 0 || file_count == 0;
         if (!stopped_at_limit && !source_error) {
             completed_this_run.insert(fidx);
