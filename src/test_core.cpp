@@ -582,6 +582,32 @@ void test_parser_split_records(TestContext& test, const std::string& root) {
     seen = parse(path, 0, overflow);
     CHECK(test, seen.size() == 2 && seen[0].id == 7 && seen[1].id == 9);
     CHECK(test, overflow.errors().size() == 1 && overflow.rejoined() == 0);
+
+    // A rejoined record that is then rejected as malformed (no url=) is not
+    // delivered, so its fragment is not counted as rejoined.
+    const std::string split_no_url = std::string("id=8\x1e\ntime=20240101\x1e\ntitle=t\x1e\nbody=a\x1f") +
+                                     "b\x1e\n\x1f\n";
+    write(path, good + split_no_url + rec("9", "t", "next"));
+    ArticleParser dropped;
+    seen = parse(path, 0, dropped);
+    CHECK(test, seen.size() == 2 && seen[0].id == 7 && seen[1].id == 9);
+    CHECK(test, dropped.errors().size() == 1 && dropped.rejoined() == 0);
+
+    // After a buffer overflow the rest of the oversized segment is discarded,
+    // even when that rest happens to begin with a well-formed record header.
+    // The overflow clears the buffer at a 4 MiB read boundary: put the fake
+    // header exactly at 16 MiB, where the fourth read ends.
+    const std::string fake = "id=99\x1e\ntime=20240101\x1e\nurl=http://example.test/99\x1e\n"
+                             "title=fake\x1e\nbody=fake";
+    const size_t body_start = good.size() + rec("8", "t", "").find("body=") + 5;
+    const size_t boundary = 16u * 1024 * 1024;
+    const std::string cut = "cut\x1f";
+    const std::string aligned = cut + std::string(boundary - body_start - cut.size(), 'x') + fake;
+    write(path, good + rec("8", "t", aligned) + rec("9", "t", "next"));
+    ArticleParser tail;
+    seen = parse(path, 0, tail);
+    CHECK(test, seen.size() == 2 && seen[0].id == 7 && seen[1].id == 9);
+    CHECK(test, tail.errors().size() == 1);
 }
 
 void test_paper_label_urls(TestContext& test) {
