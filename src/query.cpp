@@ -928,11 +928,22 @@ QueryEngine::PaperIssue QueryEngine::get_paper_issue(uint32_t date, int limit) {
         for (uint32_t i = 0; i < hb.entry_count; i++) {
             const UrlIndexEntry& ent = block[i];
             const uint32_t d = ent.crawl_date;
-            if (issue.first_date == 0 || d < issue.first_date) issue.first_date = d;
-            if (d > issue.last_date) issue.last_date = d;
-            if (d < date && d > issue.prev_date) issue.prev_date = d;
-            if (d > date && (issue.next_date == 0 || d < issue.next_date)) issue.next_date = d;
             if (d == date) hits.push_back(&ent);
+
+            const bool first = issue.first_date == 0 || d < issue.first_date;
+            const bool last = d > issue.last_date;
+            const bool prev = d < date && d > issue.prev_date;
+            const bool next = d > date && (issue.next_date == 0 || d < issue.next_date);
+            if (first || last || prev || next) {
+                uint32_t url_date = 0, page = 0;
+                uint64_t id = 0;
+                if (!parse_paper_url(entry_url_view(ent, sid, scratch), url_date, page, id) ||
+                    url_date != d) continue;
+                if (first) issue.first_date = d;
+                if (last) issue.last_date = d;
+                if (prev) issue.prev_date = d;
+                if (next) issue.next_date = d;
+            }
         }
     }
 

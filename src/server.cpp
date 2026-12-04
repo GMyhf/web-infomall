@@ -1439,8 +1439,14 @@ static std::string build_browse(QueryEngine& qe, const std::string& date_str) {
 
 // ── Newspaper pages (T-018) ───────────────────────────────────
 
+static std::string paper_date_param(uint32_t date) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%08u", date);
+    return buf;
+}
+
 static std::string paper_link(uint32_t date, const char* label) {
-    return "<a class=\"date-btn\" href=\"/paper?d=" + std::to_string(date) + "\">" +
+    return "<a class=\"date-btn\" href=\"/paper?d=" + paper_date_param(date) + "\">" +
            std::string(label) + " " + fmt_date(date) + "</a>";
 }
 
@@ -1460,17 +1466,15 @@ static std::string build_paper(QueryEngine& qe, uint32_t date) {
     }
     if (date == 0) date = issue.first_date, issue = qe.get_paper_issue(date);
 
-    std::string input_value = std::to_string(date);
-    input_value = input_value.substr(0, 4) + "-" + input_value.substr(4, 2) + "-" + input_value.substr(6, 2);
     html += "<div class=\"date-browse-bar\"><form action=\"/paper\" method=\"get\">"
             "<label>选择日期：</label>"
-            "<input type=\"date\" name=\"d\" value=\"" + html_escape(input_value) + "\""
+            "<input type=\"date\" name=\"d\" value=\"" + fmt_date(date) + "\""
             " min=\"" + fmt_date(issue.first_date) + "\" max=\"" + fmt_date(issue.last_date) + "\">"
             "<button>查看</button></form><div class=\"date-quick-grid\">";
     if (issue.prev_date) html += paper_link(issue.prev_date, "← 上一期");
     if (issue.next_date) html += paper_link(issue.next_date, "下一期 →");
     for (uint32_t y = issue.first_date / 10000; y <= issue.last_date / 10000; y++)
-        html += "<a class=\"date-btn\" href=\"/paper?d=" + std::to_string(y) + "0101\">" +
+        html += "<a class=\"date-btn\" href=\"/paper?d=" + paper_date_param(y * 10000 + 101) + "\">" +
                 std::to_string(y) + "年</a>";
     html += "</div></div>";
 
@@ -1493,7 +1497,7 @@ static std::string build_paper(QueryEngine& qe, uint32_t date) {
             }
             const std::string title = art.title.empty() ? "（无标题）" : art.title;
             html += "<div class=\"result-item\"><a href=\"/replay?url=" + url_encode(art.url) +
-                    "&date=" + std::to_string(date) + "\">" + html_escape(title) + "</a></div>";
+                    "&date=" + paper_date_param(date) + "\">" + html_escape(title) + "</a></div>";
         }
         html += "</div>";
     }

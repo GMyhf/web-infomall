@@ -39,6 +39,9 @@ RECORDS = [
     (1500000023, "19960104", label("1996", "01", "04", "00"), "零版"),
     # An ordinary web page alongside them.
     (42, "19960104", "http://www.example.test/news/1.html", "普通网页"),
+    # Same host, but outside the synthetic URL namespace.
+    (43, "00010101", f"http://{HOST}/ordinary", "非版面网址"),
+    (44, "09991231", label("0999", "12", "31", "1"), "早期版面"),
 ]
 
 
@@ -74,8 +77,8 @@ def main():
         # The rejected records taint the source (exit 2), as designed; the
         # index is still published.
         assert loaded.returncode == 2, loaded.stdout
-        assert "Loaded 7 articles" in loaded.stdout, loaded.stdout
-        assert f"including 6 newspaper page-label articles under http://{HOST}/" in loaded.stdout
+        assert "Loaded 9 articles" in loaded.stdout, loaded.stdout
+        assert f"including 7 newspaper page-label articles under http://{HOST}/" in loaded.stdout
         assert loaded.stdout.count("Invalid date or URL") == 3, loaded.stdout
 
         for lost in (archive / "data" / "199602").iterdir():
@@ -99,7 +102,7 @@ def main():
             for t in ("日期不符", "格式不符", "零版", "普通网页", "次日头版"):
                 assert t not in body, t
             assert "/paper?d=19960105" in body                 # next issue
-            assert "上一期" not in body                         # first issue has no previous
+            assert "/paper?d=09991231" in body                  # previous issue
             # server.cpp's url_encode leaves '/' and ':' as they are.
             link = ('href="/replay?url=' + urllib.parse.quote(paper_url("19960104", "4", 1500000001),
                                                               safe="/:") + '&date=19960104"')
@@ -109,7 +112,12 @@ def main():
             assert status == 200 and "次日头版" in body and "/paper?d=19960104" in body
 
             status, body = get(port, "/paper")                  # defaults to the first issue
-            assert status == 200 and "第四版甲篇" in body
+            assert status == 200 and "早期版面" in body
+            assert 'value="0999-12-31"' in body and 'min="0999-12-31"' in body
+            assert "/paper?d=09990101" in body and "&date=09991231" in body
+            assert "上一期" not in body and "非版面网址" not in body
+            status, body = get(port, "/paper?d=09991231")
+            assert status == 200 and "早期版面" in body
 
             status, body = get(port, "/paper?d=19960110")       # no issue that day
             assert status == 200 and "没有版面文章" in body and "/paper?d=19960105" in body

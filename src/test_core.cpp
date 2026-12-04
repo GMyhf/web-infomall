@@ -526,6 +526,62 @@ void test_parser_split_records(TestContext& test, const std::string& root) {
         CHECK(test, truncated.errors()[0].find("truncated final record") != std::string::npos &&
                     truncated.errors()[0].find(" at byte " + std::to_string(good.size()) + " ") !=
                         std::string::npos);
+
+    // Adjacent separators can leave empty or whitespace-only fragments in a field.
+    // An id= string at the end of the body is not a full record header.
+    for (const char* tail : {"id=literal", "id=123"}) {
+        const std::string split_body = std::string("one\x1f\x1f \x1f") + tail;
+        write(path, rec("8", "t", split_body) + good);
+        ArticleParser blank_fragment;
+        seen = parse(path, 0, blank_fragment);
+        CHECK(test, seen.size() == 2 && seen[0].body == split_body);
+        CHECK(test, blank_fragment.errors().empty());
+        CHECK(test, blank_fragment.rejoined() == 3);
+    }
+
+    // A field terminator before body= does not end the record. A bare 0x1e
+    // immediately before a stray 0x1f can also be part of a split record.
+    const std::string before_body = rec("8", "t", "intact");
+    const size_t body_at = before_body.find("body=");
+    for (const size_t cut : {body_at - 1, body_at}) {
+        write(path, before_body.substr(0, cut) + '\x1f' + before_body.substr(cut) + good);
+        ArticleParser field_boundary;
+        seen = parse(path, 0, field_boundary);
+        // With no newline after the stray byte, it prefixes body= in the
+        // second case; the parser must still retain the record as one unit.
+        CHECK(test, seen.size() == 2 && seen[0].id == 8 && seen[1].id == 7);
+        CHECK(test, field_boundary.errors().empty() && field_boundary.rejoined() == 1);
+    }
+
+    // After a complete record, a headless segment is a separate parse error.
+    const std::string orphan = "title=wrong\x1e\nbody=wrong\x1e\n\x1f\n";
+    write(path, good + orphan + rec("9", "t", "next"));
+    ArticleParser orphan_parser;
+    seen = parse(path, 0, orphan_parser);
+    CHECK(test, seen.size() == 2 && seen[0].title == "t" && seen[0].body == "fine");
+    CHECK(test, orphan_parser.rejoined() == 0 && orphan_parser.errors().size() == 1);
+    if (orphan_parser.errors().size() == 1)
+        CHECK(test, orphan_parser.errors()[0].find(" at byte " + std::to_string(good.size()) +
+                                                  " of " + path + " (after id=7)") != std::string::npos);
+
+    // Rejoining must not bypass the parser's size limit.
+    std::string oversized;
+    for (int i = 0; i < 5; i++) {
+        if (i > 0) oversized += '\x1f';
+        oversized.append(4u * 1024 * 1024, 'x');
+    }
+    write(path, good + rec("8", "t", oversized) + rec("9", "t", "next"));
+    ArticleParser bounded;
+    seen = parse(path, 0, bounded);
+    CHECK(test, seen.size() == 2 && seen[0].id == 7 && seen[1].id == 9);
+    CHECK(test, bounded.errors().size() == 1);
+
+    const std::string long_fragment = "cut\x1f" + std::string(20u * 1024 * 1024, 'x');
+    write(path, good + rec("8", "t", long_fragment) + rec("9", "t", "next"));
+    ArticleParser overflow;
+    seen = parse(path, 0, overflow);
+    CHECK(test, seen.size() == 2 && seen[0].id == 7 && seen[1].id == 9);
+    CHECK(test, overflow.errors().size() == 1 && overflow.rejoined() == 0);
 }
 
 void test_paper_label_urls(TestContext& test) {
